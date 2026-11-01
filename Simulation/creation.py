@@ -12,7 +12,6 @@ class Material:
             **self.properties
         }
         
-
     def __str__(self):
         return f"Material: {self.name}, Properties: {self.properties}"
 
@@ -43,6 +42,7 @@ class Machine:
 
         self.busy = False  # Indicates if the machine is currently processing a recipe
         self.active_recipe = None  # Track the currently active recipe
+        self.last_recipe = None
         self.process_time = 0  # Total time required for the current recipe
 
         self.inventory = inventory or Inventory()  # Each machine has its own inventory, so we can add materials to it to queue
@@ -50,6 +50,26 @@ class Machine:
         # positional variables for the machine in the world, so we can place it in a 2D space
         self.x = x
         self.y = y
+
+        #
+        self.state_window = []  # a list that tracks the state of the machine over time, whether its busy or not, whether it has enough materials to make the recipe, etc. This will be used for debugging and for the player to see what the machine is doing
+        self.state = {
+            "busy": self.busy,
+            "can_process": False}
+        #TODO: implement a method to check if the machine can't release output because inventory/storage is full
+
+        # A list of all of the ouputted materials
+        self.output_list = []
+
+    def update_state(self):
+        self.state = {
+            "busy": self.busy,
+            "can_process": any(
+                all(self.inventory.get(material) >= amount for material, amount in recipe.inputs.items())
+                for recipe in self.recipes
+            ),
+        }
+        return self.state.copy()
 
     def place_machine(self, x, y):
         #TODO: Add logic to check if the position is valid (e.g., not occupied by another machine)
@@ -62,9 +82,18 @@ class Machine:
 
     def add_material(self, material, amount):
         self.inventory.add(material, amount)
+        self.check_inventory()  # Check the inventory after adding materials
 
     def get_recipes(self):
         return self.recipes
+
+    def check_inventory(self):
+        for item in self.inventory.items:
+            print(f"Material: {item.name}, Quantity: {self.inventory.get(item)}")
+            print()
+
+    def add_transport(self, transport):
+        self.transport.append(transport)
 
     def __str__(self):
         return f"Machine: {self.name}, Recipes: {[recipe.name for recipe in self.recipes]}, Specifications: {self.specifications}"
@@ -76,29 +105,58 @@ class Machine:
             self.process_time = recipe.process_time
             for material, amount in recipe.inputs.items():
                 self.inventory.remove(material, amount)  # Remove input materials from inventory
-                print("we removed from machine inv correctly")
-            print("machine started processing")
             self.active_recipe = recipe  # Set the active recipe
+            if recipe != self.last_recipe:
+                self.clear_memory()
+            self.last_recipe = recipe
 
         else:
-            raise ValueError(f"Recipe {recipe.name} not available for machine {self.name}")
+            print(f"Machine {self.name} cannot start processing recipe {recipe.name}. Either it's busy, the recipe is not available, or there are insufficient materials in inventory.")
         
     def process(self):
         if self.busy:
             self.process_time -= 1  # Assuming each step reduces the process time by 1
             if self.process_time <= 0:
+                completed_recipe = self.active_recipe
                 self.busy = False
-                for material, amount in self.active_recipe.outputs.items():
+                self.active_recipe = None
+                self.last_recipe = completed_recipe
+                for material, amount in completed_recipe.outputs.items():
                     self.inventory.add(material, amount)
-                print(f"Machine {self.name} has finished processing recipe {self.active_recipe.name}. Outputs added to inventory.")
+                    self.output_list[-1] += amount
+                    #TODO This is a 'dumb' way of keeping track of ouputs, that doesn't account for the fact that machines can make multiple types of materials. Really, this should be a dictionary or set or something
+
+                # this is needed to ensure throughput calculations are correct, i have no idea why
+                self.output_list.append(0)
                 if transport := self.transport:
                     for t in transport:
-
-                        #TODO: This code is only true in this basic sim, since we need to implement a way to check if the materials
-                        #being transported are what we actually want and the directionality of the transporting
-                        for material, amount in self.inventory.items():
+                        for material, amount in completed_recipe.outputs.items():
                             t.transfer(material, amount)
-            print(f"Machine {self.name} is processing recipe {self.active_recipe.name}. Time remaining: {self.process_time}")
+                self.start_processing(completed_recipe)  # Automatically restart if inputs remain
+            else:
+                self.output_list.append(0)
+
+
+    # a cheap easy way to get rid of all of the stored information in the machine
+    def clear_memory(self):
+        self.state_window = []
+        self.output_list = []
+
+    def return_throughput(self):
+        output = 0
+        for i in self.output_list:
+            output+=i
+        return output / (len(self.output_list) if self.output_list else 1)
+
+    def return_utilization(self):
+        usage_time = 0
+        for state in self.state_window:
+            if state["busy"]:
+                usage_time += 1
+        return usage_time / len(self.state_window) if self.state_window else 0
+
+
+
 
 class Repository:
     # a class for a repository, which is a place in the world where materials can be retrieved
@@ -128,14 +186,14 @@ class Inventory:
     def __init__(self):
         self.items = {}
 
-    def add(self, material, amount):
+    def add(self, material=Material, amount=0):
         self.items[material] = self.items.get(material, 0) + amount  # adding the amount to the existing amount of the material in the inventory, or initializing it if it doesn't exist yet
-
+        
     def remove(self, material, amount):
         if self.items.get(material, 0) >= amount:
             self.items[material] -= amount
-        if self.items[material] == 0:
-            del self.items[material]
+            if self.items[material] == 0:
+                del self.items[material]  # Remove the material from the inventory if its quantity reaches zero
         else:
             self.items[material] = 0 # If not enough material, set to 0
 
@@ -145,33 +203,30 @@ class Inventory:
         return self.items.get(material, 0)
 
 
-    class Transport:
-        """Transport is a class for transporting materials between machines, repositories, and other locations in the world. 
-        It will have a source and destination, a capacity, and a speed. It will also have specifications for how it operates, 
-        like whether it can transport certain materials or not (so like LNG would need a special transport, and transporting 
-        by sea would be special too)
+class Transport:
+    """Transport is a class for transporting materials between machines, repositories, and other locations in the world. 
+    It will have a source and destination, a capacity, and a speed. It will also have specifications for how it operates, 
+    like whether it can transport certain materials or not (so like LNG would need a special transport, and transporting 
+    by sea would be special too)
         
-        The reason we make this a class and not a function is because we want to have these specifications and properties so we can change and access them as we go
-        We can have building blocks like conveyer belts that will have one specification, and then we can have more complex transports like trucks that will have more 
-        specifications and properties
+    The reason we make this a class and not a function is because we want to have these specifications and properties so we can change and access them as we go
+    We can have building blocks like conveyer belts that will have one specification, and then we can have more complex transports like trucks that will have more 
+    specifications and properties
         
-        I think one of the use things we want to have is like a conveyer belt with a "if next to two machines, transport automatically to the other" kind of chain that the player assigns"""
+    I think one of the use things we want to have is like a conveyer belt with a "if next to two machines, transport automatically to the other" kind of chain that the player assigns"""
 
-        def __init__(self, source, destination, capacity, speed, specifications=None):
-            self.source = source
-            self.destination = destination
-            self.capacity = capacity
-            self.speed = speed
-            self.specifications = specifications or {}
-            self.rate = capacity * speed  # rate of transport is capacity times speed
+    def __init__(self, source, destination, capacity, speed, specifications=None):
+        self.source = source
+        self.destination = destination
+        self.capacity = capacity
+        self.speed = speed
+        self.specifications = specifications or {}
+        self.rate = capacity * speed  # rate of transport is capacity times speed
 
-        def transfer(self, material, amount):
-            if self.source.inventory.get(material) >= amount and amount <= self.capacity:
-                self.source.inventory.remove(material, amount)
-                self.destination.inventory.add(material, amount)
-            else:
-                raise ValueError(f"Not enough {material.name} in source inventory or amount exceeds capacity.")
-
-        
-
-    
+    def transfer(self, material, amount):
+        #TODO: Change the logic here to implement capacity bottlenecks and speed limits, so that if the amount is greater than the capacity, it only transfers the capacity amount
+        if self.source.inventory.get(material) >= amount:
+            self.source.inventory.remove(material, amount)
+            self.destination.inventory.add(material, amount)
+        else:
+            print(f"Transfer failed: Not enough {material.name} in source inventory or amount exceeds capacity.")
