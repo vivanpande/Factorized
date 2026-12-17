@@ -14,7 +14,9 @@ class Sim:
         self.dt = time_step if time_step is not None else 1
         self.time = self.itime
 
-        """We have to do all of the """
+        """We have to do all of the simulation/user control stuff here"""
+        self.speed = 100.0  # simulation speed, in ms. 
+        self.paused = False # so that we don't have this running forever and the player can pause to make a decision
 
     def update_state(self):
         for machine in self.machines:
@@ -30,10 +32,24 @@ class Sim:
         self.machines.append(machine)
         self.recipes.append(recipe)
 
+    def find_bottleneck(self):
+        # Identify the bottleneck machine in the simulation
+        bottleneck_machine = None
+        min_throughput = float('inf')
+
+        for machine in self.machines:
+            throughput = machine.return_throughput()
+            if throughput < min_throughput:
+                min_throughput = throughput
+                bottleneck_machine = machine
+
+        return bottleneck_machine
+
     def step(self):
         # Perform a single step of the simulation
         self.update_state()
         self.time += self.dt
+        self.sleep(self.speed / 1000.0)  # Convert speed from ms to seconds
 
         # when we implement stochastic events, these should go here I think
 
@@ -41,6 +57,9 @@ class Sim:
         # Run the simulation for a specified number of steps
         for t in range(steps):
             self.step()
+
+    #TODO: implement a way to have the user control the simulation speed, pause, and resume the simulation. This could be done through a simple command-line interface or a graphical user interface.
+    
             
 
 sim = Sim()
@@ -54,7 +73,7 @@ gear_cutter = Machine("Gear_cutter")
 robot_maker = Machine("Robot_maker")
 
 smelter_gear = Transport(source=smelter, destination=gear_cutter, capacity=1, speed = 2)
-gear_robot = Transport(source=gear_cutter, destination=robot_maker, capacity=1, speed = 2)
+gear_robot = Transport(source=gear_cutter, destination=robot_maker, capacity=1, speed = 5)
 
 smelter.add_transport(smelter_gear)
 gear_cutter.add_transport(gear_robot)
@@ -81,7 +100,7 @@ sim.machines[2].add_material(gear, 10)  # Add some Gear to the Robot_maker's inv
 
 initial_inventory = {
     material.name: amount
-    for material, amount in sim.machines[0].inventory.items.items()
+    for material, amount in sim.machines[0].input_buffer.items.items()
 }
 print(f"Initial inventory of {sim.machines[0].name}: {initial_inventory}")
 sim.machines[0].start_processing(sim.machines[0].recipes[0])  # Start processing the Iron_ingot recipe in the Smelter
@@ -92,4 +111,4 @@ for machine in sim.machines:
     print(f"Output history of {machine.name}: {machine.output_list}")
     print(f"Throughput of {machine.name}: {machine.return_throughput()}")
     print(f"utilization of {machine.name}: {machine.return_utilization()}")
-    print()
+    print(f"bottleneck of factory: {sim.find_bottleneck().name if sim.find_bottleneck() else 'None'}")

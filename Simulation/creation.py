@@ -32,7 +32,7 @@ class Machine:
     """a class for machines, which are the things that make materials or other machines from recipes
     Eventually, we need to create a way to upgrade machines, so we need to have more specifications
     """
-    def __init__(self, name, recipes=None, specifications=None, inventory=None, x=None, y=None, transport=None):
+    def __init__(self, name, recipes=None, specifications=None, input_buffer=None, output_buffer=None, x=None, y=None, transport=None):
         # A machine has a name and can have multiple recipes
         self.name = name
         self.recipes = recipes or []
@@ -45,8 +45,10 @@ class Machine:
         self.last_recipe = None
         self.process_time = 0  # Total time required for the current recipe
 
-        self.inventory = inventory or Inventory()  # Each machine has its own inventory, so we can add materials to it to queue
-        
+        self.input_buffer = input_buffer or Inventory()
+        self.output_buffer = output_buffer or Inventory()
+        self.blocked = False  # Indicates if the machine is blocked due to full output buffer
+
         # positional variables for the machine in the world, so we can place it in a 2D space
         self.x = x
         self.y = y
@@ -81,15 +83,16 @@ class Machine:
         self.recipes.append(recipe)
 
     def add_material(self, material, amount):
-        self.inventory.add(material, amount)
+        self.input_buffer.add(material, amount) # we don't have to check if the buffer is full because we do that in the add function!!!! yippee forward thinking
+
         self.check_inventory()  # Check the inventory after adding materials
 
     def get_recipes(self):
         return self.recipes
 
     def check_inventory(self):
-        for item in self.inventory.items:
-            print(f"Material: {item.name}, Quantity: {self.inventory.get(item)}")
+        for item in self.input_buffer.items:
+            print(f"Material: {item.name}, Quantity: {self.input_buffer.get(item)}")
             print()
 
     def add_transport(self, transport):
@@ -100,11 +103,11 @@ class Machine:
 
     # assumes machine can only make one thing, can't run in parallel
     def start_processing(self, recipe):
-        if recipe in self.recipes and not self.busy and all(self.inventory.get(material) >= amount for material, amount in recipe.inputs.items()):
+        if recipe in self.recipes and not self.busy and all(self.inventory.get(material) >= amount for material, amount in recipe.inputs.items()) and not self.blocked:
             self.busy = True
             self.process_time = recipe.process_time
             for material, amount in recipe.inputs.items():
-                self.inventory.remove(material, amount)  # Remove input materials from inventory
+                self.input_buffer.remove(material, amount)  # Remove input materials from inventory
             self.active_recipe = recipe  # Set the active recipe
             if recipe != self.last_recipe:
                 self.clear_memory()
@@ -122,8 +125,13 @@ class Machine:
                 self.active_recipe = None
                 self.last_recipe = completed_recipe
                 for material, amount in completed_recipe.outputs.items():
-                    self.inventory.add(material, amount)
-                    self.output_list[-1] += amount
+                    if self.output_buffer.full:
+                        self.output_buffer.force_add(material, amount)  # Force add to output buffer even if full
+                        self.output_list[-1] += amount
+                        self.blocked = True  # Set the blocked flag to True if the output buffer is full
+                    else:
+                        self.output_buffer.add(material, amount)
+                        self.output_list[-1] += amount
                     #TODO This is a 'dumb' way of keeping track of ouputs, that doesn't account for the fact that machines can make multiple types of materials. Really, this should be a dictionary or set or something
 
                 # this is needed to ensure throughput calculations are correct, i have no idea why
@@ -131,7 +139,7 @@ class Machine:
                 if transport := self.transport:
                     for t in transport:
                         for material, amount in completed_recipe.outputs.items():
-                            t.transfer(material, amount)
+                            t.transfer(material)
                 self.start_processing(completed_recipe)  # Automatically restart if inputs remain
             else:
                 self.output_list.append(0)
@@ -183,12 +191,24 @@ class Repository:
 class Inventory:
     """Inventory will be a general class for machine, silo, and player inventories. It will be a dictionary, where items are values and positions are keys
     Methods to move items around in the inventory will need to be implemented so we can easily transfer this to graphics"""
-    def __init__(self):
+    def __init__(self, capacity=100):
         self.items = {}
+        self.capacity = capacity
+        self.cap_bottlenecked = []
+        self.full = False  # Flag to indicate if the inventory is full
 
     def add(self, material=Material, amount=0):
+        if sum(self.items.values()) + amount > self.capacity:
+            print(f"Cannot add {amount} of {material.name}: Inventory is full.")
+            self.cap_bottlenecked.append(1)
+            return
         self.items[material] = self.items.get(material, 0) + amount  # adding the amount to the existing amount of the material in the inventory, or initializing it if it doesn't exist yet
-        
+        self.cap_bottlenecked.append(0)
+
+    def force_add(self, material=Material, amount=0):
+        self.items[material] = self.items.get(material, 0) + amount  # adding the amount to the existing amount of the material in the inventory, or initializing it if it doesn't exist yet
+        self.cap_bottlenecked.append(1)
+    
     def remove(self, material, amount):
         if self.items.get(material, 0) >= amount:
             self.items[material] -= amount
@@ -222,11 +242,20 @@ class Transport:
         self.speed = speed
         self.specifications = specifications or {}
         self.rate = capacity * speed  # rate of transport is capacity times speed
-
-    def transfer(self, material, amount):
-        #TODO: Change the logic here to implement capacity bottlenecks and speed limits, so that if the amount is greater than the capacity, it only transfers the capacity amount
-        if self.source.inventory.get(material) >= amount:
-            self.source.inventory.remove(material, amount)
-            self.destination.inventory.add(material, amount)
+        self.timer = 0  # Initialize the timer for transfer
+        
+    def transfer(self, material):
+        if self.timer >= self.speed:
+            amount = min(self.capacity, self.source.inventory.get(material))
+            if amount > 0:
+                if self.source.inventory.get(material) >= amount and self.destination.inventory.capacity >= sum(self.destination.inventory.items.values()) + amount:
+                    self.source.inventory.remove(material, amount)
+                    self.destination.inventory.add(material, amount)
+                else:
+                    print(f"Transfer failed: Not enough {material.name} in source inventory or amount exceeds destination capacity.")
+                self.timer = 0
         else:
-            print(f"Transfer failed: Not enough {material.name} in source inventory or amount exceeds capacity.")
+            self.timer += 1
+                
+
+        
